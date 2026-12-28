@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept empty values such as `{"date": null}` or `"none"` in metadata responses as missing instead of failing the metadata step.
+
 ## [v1.22.0](https://github.com/ressl/paperless-archivist/releases/tag/v1.22.0) · 2026-12-16
 
 - Preview batch and retention actions, keep review edits and choose OCR and metadata steps separately.

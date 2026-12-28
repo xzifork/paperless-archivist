@@ -2273,6 +2273,11 @@ pub struct ParsedMetadataSuggestion {
 enum MetadataFieldShape {
     Scalar,
     Object(&'static [&'static str]),
+    /// Object that only carries information while `value_field` is set.
+    ObjectWithValue {
+        object_fields: &'static [&'static str],
+        value_field: &'static str,
+    },
     ObjectWithArrayItems {
         object_fields: &'static [&'static str],
         array_field: &'static str,
@@ -2297,7 +2302,10 @@ pub fn parse_metadata_suggestion(text: &str) -> ParsedMetadataSuggestion {
     out.title = decode_metadata_field(
         &mut object,
         "title",
-        MetadataFieldShape::Object(&["title", "confidence"]),
+        MetadataFieldShape::ObjectWithValue {
+            object_fields: &["title", "confidence"],
+            value_field: "title",
+        },
         &mut decoded_fields,
         &mut null_fields,
         &mut invalid_fields,
@@ -2306,7 +2314,10 @@ pub fn parse_metadata_suggestion(text: &str) -> ParsedMetadataSuggestion {
     out.document_type = decode_metadata_field(
         &mut object,
         "document_type",
-        MetadataFieldShape::Object(&["name", "confidence", "evidence"]),
+        MetadataFieldShape::ObjectWithValue {
+            object_fields: &["name", "confidence", "evidence"],
+            value_field: "name",
+        },
         &mut decoded_fields,
         &mut null_fields,
         &mut invalid_fields,
@@ -2315,7 +2326,10 @@ pub fn parse_metadata_suggestion(text: &str) -> ParsedMetadataSuggestion {
     out.correspondent = decode_metadata_field(
         &mut object,
         "correspondent",
-        MetadataFieldShape::Object(&["name", "confidence", "evidence"]),
+        MetadataFieldShape::ObjectWithValue {
+            object_fields: &["name", "confidence", "evidence"],
+            value_field: "name",
+        },
         &mut decoded_fields,
         &mut null_fields,
         &mut invalid_fields,
@@ -2330,20 +2344,14 @@ pub fn parse_metadata_suggestion(text: &str) -> ParsedMetadataSuggestion {
         &mut invalid_fields,
         &mut unknown_field_count,
     )
-    .map(|name| name.trim().to_owned())
-    .filter(|name| !name.is_empty());
-    if out.new_correspondent.is_none()
-        && decoded_fields
-            .last()
-            .is_some_and(|field| field == "new_correspondent")
-    {
-        decoded_fields.pop();
-        null_fields.push("new_correspondent".to_owned());
-    }
+    .map(|name| name.trim().to_owned());
     out.document_date = decode_metadata_field(
         &mut object,
         "document_date",
-        MetadataFieldShape::Object(&["date", "confidence", "evidence", "warnings"]),
+        MetadataFieldShape::ObjectWithValue {
+            object_fields: &["date", "confidence", "evidence", "warnings"],
+            value_field: "date",
+        },
         &mut decoded_fields,
         &mut null_fields,
         &mut invalid_fields,
@@ -2403,14 +2411,14 @@ fn decode_metadata_field<T: DeserializeOwned>(
     unknown_field_count: &mut usize,
 ) -> Option<T> {
     let value = object.remove(field)?;
-    if value.is_null() {
-        null_fields.push(field.to_owned());
-        return None;
-    }
     let nested_unknown_count = metadata_unknown_property_count(&value, shape);
     if nested_unknown_count > 0 {
         invalid_fields.push(field.to_owned());
         *unknown_field_count += nested_unknown_count;
+        return None;
+    }
+    if is_empty_metadata_value(&value, shape) {
+        null_fields.push(field.to_owned());
         return None;
     }
     match serde_json::from_value(value) {
@@ -2425,8 +2433,34 @@ fn decode_metadata_field<T: DeserializeOwned>(
     }
 }
 
+/// Models without schema-constrained output also write a missing value as
+/// `{"name": null}`, `""`, `"null"` or `"none"`. These mean the same as `null`.
+/// An object that lacks its value field stays a contract violation.
+fn is_empty_metadata_value(value: &Value, shape: MetadataFieldShape) -> bool {
+    let value = match (shape, value) {
+        (MetadataFieldShape::ObjectWithValue { value_field, .. }, Value::Object(object)) => {
+            object.get(value_field)
+        }
+        _ => Some(value),
+    };
+    match value {
+        Some(Value::Null) => true,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            text.is_empty()
+                || text.eq_ignore_ascii_case("null")
+                || text.eq_ignore_ascii_case("none")
+        }
+        _ => false,
+    }
+}
+
 fn metadata_unknown_property_count(value: &Value, shape: MetadataFieldShape) -> usize {
     let (MetadataFieldShape::Object(allowed_fields)
+    | MetadataFieldShape::ObjectWithValue {
+        object_fields: allowed_fields,
+        ..
+    }
     | MetadataFieldShape::ObjectWithArrayItems {
         object_fields: allowed_fields,
         ..
@@ -4858,6 +4892,85 @@ mod tests {
             assert!(!diagnostics.contains("raw-invalid-secret"));
             assert!(!diagnostics.contains("invented_secret_key"));
             assert!(!diagnostics.contains("must-not-be-persisted"));
+        }
+    }
+
+    #[test]
+    fn metadata_parser_treats_empty_values_as_null() {
+        let parsed = parse_metadata_suggestion(
+            r#"{
+                "title":{"title":"Device Manual","confidence":0.95},
+                "correspondent":{"name":null,"confidence":0.0},
+                "new_correspondent":"Acme Corp",
+                "document_date":{"date":null,"confidence":0.0}
+            }"#,
+        );
+        assert_eq!(parsed.diagnostics.status, MetadataParseStatus::Valid);
+        assert_eq!(
+            parsed.diagnostics.null_fields,
+            vec!["correspondent", "document_date"]
+        );
+        assert!(parsed.suggestion.correspondent.is_none());
+        assert!(parsed.suggestion.document_date.is_none());
+        assert_eq!(
+            parsed.suggestion.new_correspondent.as_deref(),
+            Some("Acme Corp")
+        );
+
+        for (field, value_field) in [
+            ("title", "title"),
+            ("document_type", "name"),
+            ("correspondent", "name"),
+            ("document_date", "date"),
+        ] {
+            for empty in [json!(null), json!(" "), json!("null"), json!("None")] {
+                for value in [
+                    empty.clone(),
+                    json!({ value_field: empty, "confidence": 0.0 }),
+                ] {
+                    let response = json!({ field: value }).to_string();
+                    let parsed = parse_metadata_suggestion(&response);
+                    assert_eq!(
+                        parsed.diagnostics.status,
+                        MetadataParseStatus::Omitted,
+                        "{response}"
+                    );
+                    assert_eq!(parsed.diagnostics.null_fields, vec![field], "{response}");
+                }
+            }
+        }
+
+        let none = parse_metadata_suggestion(r#"{"new_correspondent":"none"}"#);
+        assert_eq!(none.diagnostics.status, MetadataParseStatus::Omitted);
+        assert!(none.suggestion.new_correspondent.is_none());
+
+        let no_tags = parse_metadata_suggestion(r#"{"tags":"none","fields":""}"#);
+        assert_eq!(no_tags.diagnostics.status, MetadataParseStatus::Omitted);
+        assert_eq!(no_tags.diagnostics.null_fields, vec!["tags", "fields"]);
+    }
+
+    #[test]
+    fn metadata_parser_still_rejects_malformed_objects_without_a_value() {
+        for (response, unknown_field_count) in [
+            (r#"{"document_date":{"date":20260717}}"#, 0),
+            (r#"{"document_date":{"confidence":0.9}}"#, 0),
+            (r#"{"document_date":{"date":null,"day":"17"}}"#, 1),
+        ] {
+            let parsed = parse_metadata_suggestion(response);
+            assert_eq!(
+                parsed.diagnostics.status,
+                MetadataParseStatus::ContractViolation,
+                "{response}"
+            );
+            assert_eq!(
+                parsed.diagnostics.invalid_fields,
+                vec!["document_date"],
+                "{response}"
+            );
+            assert_eq!(
+                parsed.diagnostics.unknown_field_count, unknown_field_count,
+                "{response}"
+            );
         }
     }
 
